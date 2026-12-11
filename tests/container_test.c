@@ -186,6 +186,13 @@ static void header_channels_case(void)
     assert(ac3_packet_channels(adts, sizeof(adts)) == 0);
 
     assert(adts_packet_channels(adts, sizeof(adts)) == 2);
+    assert(adts_packet_rate(adts, sizeof(adts)) == 44100);  /* sampling_frequency_index 4 */
+    adts[2] = 0x4C;                             /* index 3, channel_configuration 2 */
+    assert(adts_packet_rate(adts, sizeof(adts)) == 48000);
+    adts[2] = 0x7C;                             /* index 15: none */
+    assert(adts_packet_rate(adts, sizeof(adts)) == 0);
+    assert(adts_packet_rate(adts, 6) == 0);
+    assert(adts_packet_rate(ac3_51, sizeof(ac3_51)) == 0);
     adts[2] = 0x51;                             /* channel_configuration 6 */
     assert(adts_packet_channels(adts, sizeof(adts)) == 6);
     adts[3] = 0xC0;                             /* 7: 8 channels */
@@ -231,6 +238,34 @@ static void header_channels_case(void)
         audio_live_header_channels(8, &stream, adts, sizeof(adts));
     assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 6);
     assert(!container_ffmpeg_audio_live_info(7, &channels, &description, &info));
+    /* read ahead of the playback: a change waits for its PTS */
+    container_ffmpeg_audio_live_position(10 * 90000);
+    adts[2] = 0x50;
+    adts[3] = 0x80;                             /* channel_configuration 2 */
+    audio_live_read_pts = 40 * 90000;
+    for (i = 0; i < 3; i++)
+        audio_live_header_channels(8, &stream, adts, sizeof(adts));
+    assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 6);
+    adts[2] = 0x51;                             /* 6 again at 80 s */
+    audio_live_read_pts = 80 * 90000;
+    for (i = 0; i < 3; i++)
+        audio_live_header_channels(8, &stream, adts, sizeof(adts));
+    container_ffmpeg_audio_live_position(39 * 90000);
+    assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 6);
+    container_ffmpeg_audio_live_position(40 * 90000);
+    assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 2);
+    container_ffmpeg_audio_live_position(80 * 90000);
+    assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 6);
+    /* a seek gives what waits at once */
+    adts[2] = 0x50;
+    audio_live_read_pts = 100 * 90000;
+    for (i = 0; i < 3; i++)
+        audio_live_header_channels(8, &stream, adts, sizeof(adts));
+    assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 6);
+    audio_live_seek();
+    assert(container_ffmpeg_audio_live_info(8, &channels, &description, &info) && channels == 2);
+    container_ffmpeg_audio_live_position(-1);
+    audio_live_read_pts = INVALID_PTS_VALUE;
     avcodec_parameters_free(&stream.codecpar);
 
     /* DTS:X as eServiceMP3 names it */
@@ -353,30 +388,216 @@ static void bitrate_bytes_case(void)
 
     container_ffmpeg_get_bitrate_bytes(&v, &a);
     assert(v == -1 && a == -1);
-    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, 0);
-    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, -5);
+    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], 0);
+    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], -5);
     container_ffmpeg_get_bitrate_bytes(&v, &a);
     assert(v == -1 && a == -1);
-    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, 1000);
-    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, 24);
+    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], 1000);
+    bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], 24);
     container_ffmpeg_get_bitrate_bytes(&v, &a);
     assert(v == -1 && a == 1024);
     bitrate_video_bytes = UINT32_MAX - 99;
-    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, 100);
+    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 100);
     container_ffmpeg_get_bitrate_bytes(&v, &a);
     assert(v == 0 && a == 1024);
-    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, 4096);
+    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 4096);
     container_ffmpeg_get_bitrate_bytes(&v, &a);
     assert(v == 4096 && a == 1024);
     bitrate_video_bytes = bitrate_audio_bytes = 0;
     bitrate_have_video = bitrate_have_audio = 0;
+    memset(bitratePlayed, 0, sizeof(bitratePlayed));
+}
+
+/* "BR" counts what is played: a file read 10 s ahead gives the bytes up to
+ * the playback position; it stands while the position stands, never goes
+ * back, and goes on from its value after a seek and a PTS jump back. */
+static void bitrate_played_case(void)
+{
+    int64_t v, a;
+    int i;
+
+    memset(bitratePlayed, 0, sizeof(bitratePlayed));
+    container_ffmpeg_get_played_bytes(0, &v, &a);
+    assert(v == -1 && a == -1);
+    for (i = 0; i < 100; i++)
+    {
+        latestPts = (int64_t)i * 9000;                  /* 100 ms apart */
+        bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 1000);
+    }
+    container_ffmpeg_get_played_bytes(0, &v, &a);
+    assert(v == 1000 && a == -1);
+    container_ffmpeg_get_played_bytes(45000, &v, &a);   /* 0.5 s */
+    assert(v == 6000);
+    container_ffmpeg_get_played_bytes(-1, &v, &a);      /* no position: stands */
+    assert(v == 6000);
+    container_ffmpeg_get_played_bytes(0, &v, &a);       /* never back */
+    assert(v == 6000);
+    container_ffmpeg_get_played_bytes(99 * 9000, &v, &a);
+    assert(v == 100000);
+
+    /* packets within 100 ms add to the last sample */
+    latestPts = 99 * 9000 + 4500;
+    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 7);
+    assert(bitratePlayed[0].count == 100);
+    container_ffmpeg_get_played_bytes(99 * 9000, &v, &a);
+    assert(v == 100007);
+
+    /* a seek: the old samples are void, the counter goes on from 100007 */
+    bitrate_played_reset();
+    latestPts = 2700000;                                /* 30 s */
+    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 500);
+    container_ffmpeg_get_played_bytes(99 * 9000, &v, &a);  /* still the old position */
+    assert(v == 100007);
+    container_ffmpeg_get_played_bytes(2700000, &v, &a);
+    assert(v == 100507);
+
+    /* a PTS jump back of more than 1 s: a new start, the counter goes on */
+    latestPts = 0;
+    bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 200);
+    container_ffmpeg_get_played_bytes(0, &v, &a);
+    assert(v == 100707);
+
+    /* more samples than kept: the oldest go, the counter still never goes back */
+    for (i = 1; i <= BITRATE_SAMPLES + 10; i++)
+    {
+        latestPts = (int64_t)i * 9000;
+        bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], 1);
+    }
+    assert(bitratePlayed[0].count == BITRATE_SAMPLES);
+    container_ffmpeg_get_played_bytes(9000, &v, &a);
+    assert(v == 100707);
+    container_ffmpeg_get_played_bytes((int64_t)(BITRATE_SAMPLES + 10) * 9000, &v, &a);
+    assert(v == 100707 + BITRATE_SAMPLES + 10);
+
+    latestPts = 0;
+    bitrate_video_bytes = bitrate_audio_bytes = 0;
+    bitrate_have_video = bitrate_have_audio = 0;
+    memset(bitratePlayed, 0, sizeof(bitratePlayed));
+}
+
+/* MPEG-TS stream_type 0x11 whose codec the short probe lost: set to AAC LATM;
+ * other streams and other containers are left alone */
+static void latm_codec_case(void)
+{
+    AVFormatContext *av = avformat_alloc_context();
+    AVStream *lost, *other;
+
+    assert(av);
+    av->iformat = av_find_input_format("mpegts");
+    assert(av->iformat);
+    lost = avformat_new_stream(av, NULL);
+    other = avformat_new_stream(av, NULL);
+    assert(lost && other);
+    lost->codecpar->codec_tag = 0x11;
+    other->codecpar->codec_tag = 0x06;
+    mpegts_latm_codec_fix(av);
+    assert(lost->codecpar->codec_id == AV_CODEC_ID_AAC_LATM);
+    assert(lost->codecpar->codec_type == AVMEDIA_TYPE_AUDIO);
+    assert(other->codecpar->codec_id == AV_CODEC_ID_NONE);
+
+    lost->codecpar->codec_id = AV_CODEC_ID_NONE;
+    av->iformat = av_find_input_format("matroska");
+    if (av->iformat)
+    {
+        mpegts_latm_codec_fix(av);
+        assert(lost->codecpar->codec_id == AV_CODEC_ID_NONE);
+    }
+    av->iformat = NULL;
+    avformat_free_context(av);
+}
+
+/* The two "Will reconnect" lines of libavformat/http.c (open and read) become
+ * a reconnect message; other lines and lines below the warning level do not. */
+static void reconnect_message_case(void)
+{
+    int before = notifications;
+
+    ffmpeg_log_note(AV_LOG_WARNING, "[http @ 0x55aa] Will reconnect at 0 in 1 second(s).\n");
+    assert(notifications == before + 1);
+    assert(!strcmp(notification, "{\"reconnect\":{\"at\":0,\"delay\":1}}\n"));
+
+    ffmpeg_log_note(AV_LOG_WARNING,
+                    "[http @ 0x55aa] Will reconnect at 5368709120 in 0 second(s), error=End of file.\n");
+    assert(notifications == before + 2);
+    assert(!strcmp(notification, "{\"reconnect\":{\"at\":5368709120,\"delay\":0}}\n"));
+
+    ffmpeg_log_note(AV_LOG_ERROR, "[http @ 0x55aa] Failed to reconnect at 4096.\n");
+    ffmpeg_log_note(AV_LOG_VERBOSE, "[http @ 0x55aa] Will reconnect at 7 in 1 second(s).\n");
+    ffmpeg_log_note(AV_LOG_WARNING, "[http @ 0x55aa] Will reconnect at soon\n");
+    assert(notifications == before + 2);
+    /* the cases after this one count their own messages from 0 */
+    notifications = before;
+    notification[0] = '\0';
+}
+
+/* a server that sends data before the range (fake_range_*) */
+static void fake_range_case(void)
+{
+    FakeRange_t f;
+    const int64_t s = AV_TIME_BASE;
+
+    fake_range_reset(&f);
+    /* an honest server: the seek lands near the target, nothing dropped */
+    fake_range_seek(&f, 38 * s, 1);
+    assert(!fake_range_packet(&f, 37 * s, 1, 1, 1));
+    assert(!fake_range_packet(&f, 37 * s + s / 25, 1, 1, 0));
+    /* a target near the start and an input that is not checked: no check */
+    fake_range_seek(&f, 5 * s, 1);
+    assert(!fake_range_packet(&f, s / 10, 1, 1, 1));
+    fake_range_seek(&f, 38 * s, 0);
+    assert(!fake_range_packet(&f, s / 10, 1, 1, 1));
+    /* a landing within the slack before the target: kept */
+    fake_range_seek(&f, 38 * s, 1);
+    assert(!fake_range_packet(&f, 29 * s, 1, 1, 1));
+
+    /* the start of the minute before, far before the target: read on to it */
+    fake_range_seek(&f, 109 * s, 1);
+    assert(fake_range_packet(&f, 60 * s, 1, 1, 1) == 1);
+    assert(fake_range_packet(&f, 100 * s, 1, 1, 1) == 1);
+    assert(fake_range_packet(&f, 109 * s, 1, 1, 0) == 1);
+    assert(!fake_range_packet(&f, 109 * s + s / 2, 1, 1, 1));
+    assert(!fake_range_packet(&f, 110 * s, 1, 0, 0));
+    /* the next seek is checked again: it lands */
+    fake_range_seek(&f, 200 * s, 1);
+    assert(!fake_range_packet(&f, 199 * s, 1, 1, 1));
+    /* a new seek ends the reading on of the one before */
+    fake_range_seek(&f, 109 * s, 1);
+    assert(fake_range_packet(&f, 60 * s, 1, 1, 1) == 1);
+    fake_range_seek(&f, 70 * s, 1);
+    assert(!fake_range_packet(&f, 69 * s, 1, 1, 1));
+
+    /* the start of the file after a seek to 38 s: from byte 0, read on */
+    fake_range_seek(&f, 38 * s, 1);
+    assert(fake_range_packet(&f, s / 10, 1, 1, 1) == 2);
+    assert(fake_range_packet(&f, s / 10, 1, 1, 1) == 1);
+    assert(fake_range_packet(&f, AV_NOPTS_VALUE, 1, 0, 0));
+    assert(fake_range_packet(&f, 20 * s, 1, 0, 0));
+    /* at the target: audio and a video frame that is not a key wait */
+    assert(fake_range_packet(&f, 38 * s, 1, 0, 0));
+    assert(fake_range_packet(&f, 38 * s, 1, 1, 0));
+    assert(!fake_range_packet(&f, 38 * s + s / 2, 1, 1, 1));
+    assert(!fake_range_packet(&f, 38 * s + s / 2, 1, 0, 0));
+    assert(!fake_range_packet(&f, AV_NOPTS_VALUE, 1, 0, 0));
+
+    /* audio only needs no keyframe */
+    fake_range_seek(&f, 50 * s, 1);
+    assert(fake_range_packet(&f, 30 * s, 0, 0, 0) == 1);
+    assert(fake_range_packet(&f, 45 * s, 0, 0, 0));
+    assert(!fake_range_packet(&f, 50 * s, 0, 0, 0));
+
+    fake_range_reset(&f);
+    assert(f.checkUs == AV_NOPTS_VALUE && f.skipUntilUs == AV_NOPTS_VALUE && !f.skipWaitKey);
 }
 
 int main(void)
 {
     CustomIOCtx_t io = {0};
+    reconnect_message_case();
+    fake_range_case();
+    latm_codec_case();
     header_channels_case();
     bitrate_bytes_case();
+    bitrate_played_case();
     ac4_pcm_case();
     uint8_t bytes[8];
     dts_dejitter_case(0, 48000, 13, 1);

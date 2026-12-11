@@ -136,6 +136,20 @@ static inline void PlayThreadSetRunning(int32_t running)
     __atomic_store_n(&hasPlayThreadStarted, running, __ATOMIC_RELEASE);
 }
 
+/* 1 while the play thread has read to the end and waits for the decoders to
+ * play out what they have: the position stands then without a stall. */
+static int32_t readAtEnd = 0;
+
+static inline void ReadAtEndSet(int32_t atEnd)
+{
+    __atomic_store_n(&readAtEnd, atEnd, __ATOMIC_RELAXED);
+}
+
+int container_ffmpeg_read_at_end(void)
+{
+    return __atomic_load_n(&readAtEnd, __ATOMIC_RELAXED);
+}
+
 static AVFormatContext *avContextTab[IPTV_AV_CONTEXT_MAX_NUM] = {NULL, NULL};
 static int32_t use_custom_io[IPTV_AV_CONTEXT_MAX_NUM] = {0, 0};
 static AVDictionary *g_avio_opts = NULL;
@@ -173,11 +187,12 @@ static int32_t restart_audio_resampling = 0;
 static int64_t g_seek_target_seconds = 0;
 static bool g_do_seek_target_seconds = false;
 
-#ifdef HAVE_DREAMNEXTGEN
-/* After a seek audio starts with the first video keyframe: the kernel syncs
- * the audio to the clock the video sets, audio from before the keyframe stays
- * late by up to a GOP. Packets before the keyframe, and the count to give up
- * on streams that mark no keyframes. */
+#ifdef HAVE_KEYFRAME_TRICK
+/* DreamNextGen: after a seek audio starts with the first video keyframe: the
+ * kernel syncs the audio to the clock the video sets, audio from before the
+ * keyframe stays late by up to a GOP. Packets before the keyframe, and the
+ * count to give up on streams that mark no keyframes. Other outputs wait for
+ * the keyframe only after the seeks of the trick play. */
 static bool seekWaitVideoKey = false;
 static int64_t seekVideoKeyPts = INVALID_PTS_VALUE;
 static int32_t seekVideoSkipped = 0;
@@ -195,7 +210,186 @@ static int64_t trickOutPts = INVALID_PTS_VALUE;     /* output PTS of the last ke
 static int64_t trickKeyPts = INVALID_PTS_VALUE;     /* stream PTS of the last keyframe */
 static int64_t trickDueNs = 0;              /* the last keyframe is on screen then */
 static int64_t trickStartNs = 0;
-static int32_t trickMiss = 0;               /* seeks that found no keyframe beyond the last one */
+static int32_t trickMiss = 0;               /* the step is doubled so often (a GOP longer than it) */
+static int32_t trickMissRun = 0;            /* seeks in a row that found no keyframe beyond the last one */
+static int64_t trickReadOnPts = INVALID_PTS_VALUE;  /* forwards: keyframes before it are read over */
+static int64_t trickKeyPos = -1;            /* byte position of the last keyframe */
+static bool trickUseBytes = false;          /* MPEG-TS/PS: steps by bytes, see the seek */
+/* The first keyframe after the start or a change of the speed is shown a
+ * step after the picture on screen, however far it is (a GOP of 5 s at
+ * speed 2 would stand 2.5 s; speed changes in quick succession none). */
+static bool trickFirst = false;
+/* Packets are taken only after a seek of the trick play: the one the play
+ * thread had read before the start (up to the read-ahead of the decoder
+ * buffers, a minute and more) is not a keyframe of the trick play. */
+static bool trickSought = false;
+/* A command waits for the container lock: the play thread, which drops
+ * packet after packet while it winds, leaves it a gap. */
+static int trickCmdWaiting = 0;
+/* After the end the play thread reads nothing until the seek to the picture
+ * on screen comes (or the trick play starts again): what it would read and
+ * write from the last step on fills the decoder and holds up that seek. */
+static bool trickHold = false;
+static int64_t trickHoldNs = 0;
+/* A progressive http(s) input whose server sends data from before the range
+ * asked for (an Xtream catch-up server sends from the start of the minute
+ * the range falls in): no step lands where it should. The first packet after
+ * a step tells: see trick_landing(). Then the input is not wound any more. */
+#define TRICK_FAKE_SHORT_US (10 * AV_TIME_BASE)
+static bool trickHttp = false;              /* progressive http(s): the steps are checked */
+static int64_t trickCheckUs = AV_NOPTS_VALUE;   /* the target of the step to check, from the start */
+static int64_t trickCheckKeyUs = AV_NOPTS_VALUE; /* the keyframe it went from, none: not known */
+/* The stream PTS of the keyframe at trickKeyPos (at the start: one before
+ * the picture on screen, see read_key_find()) */
+static int64_t trickKeyPosPts = INVALID_PTS_VALUE;
+/* The video keyframes read while it plays, PTS and byte position: the first
+ * step by bytes goes from the keyframe before the picture on screen, not
+ * from a position at the mean rate (minutes off in a long recording with a
+ * varying rate). Written by the play thread under the read lock, read under
+ * the write lock. */
+#define READ_KEY_MAX 256
+static int64_t readKeyPts[READ_KEY_MAX];
+static int64_t readKeyPos[READ_KEY_MAX];
+static int readKeyCount = 0;
+static int readKeyNext = 0;
+
+static void read_key_add(int64_t pts, int64_t pos)
+{
+    readKeyPts[readKeyNext] = pts;
+    readKeyPos[readKeyNext] = pos;
+    readKeyNext = (readKeyNext + 1) % READ_KEY_MAX;
+    if (readKeyCount < READ_KEY_MAX)
+        readKeyCount++;
+}
+
+/* the last keyframe read at or before pts (at most 60 s before it), its
+ * byte position; -1: none */
+static int64_t read_key_find(int64_t pts, int64_t *keyPts)
+{
+    int64_t best = -1, bestDiff = 60 * 90000LL + 1;
+    int i;
+    for (i = 0; i < readKeyCount; i++)
+    {
+        int64_t diff = pts_clock_difference(pts, readKeyPts[i]);
+        if (diff >= 0 && diff < bestDiff)
+        {
+            bestDiff = diff;
+            best = readKeyPos[i];
+            *keyPts = readKeyPts[i];
+        }
+    }
+    return best;
+}
+static int64_t trickCheckStepUs = 0;        /* its length, signed */
+static bool trickUnwindable = false;
+/* Called when the input turns out not to be windable: main/exteplayer.c
+ * sends EPLAYER3_EXTENDED again with "trick":0 (ServiceApp winds with jumps
+ * from the next key press on). */
+void (*ffmpeg_trick_lost_cb)(void) = NULL;
+/* The keyframes written while winding, output PTS and stream PTS: the
+ * position is the one on screen, not where the decoder clock runs on to
+ * (a Vu+ decoder clock runs on after the last picture). */
+#define TRICK_SHOWN_MAX 64
+static pthread_mutex_t trickShownMutex = PTHREAD_MUTEX_INITIALIZER;
+static int64_t trickShownOut[TRICK_SHOWN_MAX];
+static int64_t trickShownKey[TRICK_SHOWN_MAX];
+static int64_t trickShownPos[TRICK_SHOWN_MAX];
+static int trickShownCount = 0;             /* entries, up to TRICK_SHOWN_MAX */
+static int trickShownNext = 0;              /* the next one written */
+static int64_t trickShownFirst = INVALID_PTS_VALUE; /* stream PTS before the first one */
+static int64_t trickShownFirstPos = -1;     /* a byte position to step from, -1: not known */
+static int64_t trickShownFirstPosPts = INVALID_PTS_VALUE; /* the stream PTS there */
+
+static void trick_shown_reset(int64_t anchor, int64_t pos, int64_t posPts)
+{
+    pthread_mutex_lock(&trickShownMutex);
+    trickShownCount = trickShownNext = 0;
+    trickShownFirst = anchor;
+    trickShownFirstPos = pos;
+    trickShownFirstPosPts = posPts;
+    pthread_mutex_unlock(&trickShownMutex);
+}
+
+static void trick_shown_add(int64_t out, int64_t key, int64_t pos)
+{
+    pthread_mutex_lock(&trickShownMutex);
+    trickShownOut[trickShownNext] = out;
+    trickShownKey[trickShownNext] = key;
+    trickShownPos[trickShownNext] = pos;
+    trickShownNext = (trickShownNext + 1) % TRICK_SHOWN_MAX;
+    if (trickShownCount < TRICK_SHOWN_MAX)
+        trickShownCount++;
+    pthread_mutex_unlock(&trickShownMutex);
+}
+
+/* The stream PTS of the keyframe on screen at the output PTS screen: the
+ * last one written whose output PTS is not after it; *pos (if not NULL) a
+ * byte position to step from, *posPts the stream PTS there (the keyframe,
+ * before the first one the one read before the picture on screen). */
+static int64_t trick_shown_key(int64_t screen, int64_t *pos, int64_t *posPts)
+{
+    int64_t key, keyPos, keyPosPts;
+    int i;
+    pthread_mutex_lock(&trickShownMutex);
+    key = trickShownFirst;
+    keyPos = trickShownFirstPos;
+    keyPosPts = trickShownFirstPosPts;
+    for (i = 0; i < trickShownCount; i++)
+    {
+        int idx = (trickShownNext - trickShownCount + i + TRICK_SHOWN_MAX) % TRICK_SHOWN_MAX;
+        if (i == 0 && trickShownCount == TRICK_SHOWN_MAX)
+        {
+            key = keyPosPts = trickShownKey[idx];   /* older ones are gone */
+            keyPos = trickShownPos[idx];
+        }
+        if (pts_clock_difference(screen, trickShownOut[idx]) < 0)
+            break;
+        key = keyPosPts = trickShownKey[idx];
+        keyPos = trickShownPos[idx];
+    }
+    pthread_mutex_unlock(&trickShownMutex);
+    if (pos)
+        *pos = keyPos;
+    if (posPts)
+        *posPts = keyPosPts;
+    return key;
+}
+
+/* MPEG-TS and PS: a step can go by bytes (see the trick step) */
+static int trick_bytes_ok(const AVFormatContext *in)
+{
+    return in && in->pb && in->iformat && !(in->iformat->flags & AVFMT_NO_BYTE_SEEK) && in->iformat->name &&
+           (!strcmp(in->iformat->name, "mpegts") || !strcmp(in->iformat->name, "mpeg"));
+}
+
+/* a progressive http(s) input: not HLS or DASH, which seek by segments */
+static int url_is_http(const char *url); /* live_preroll.c */
+
+static int trick_http_input(const AVFormatContext *in)
+{
+    return in && in->iformat && in->iformat->name && url_is_http(in->url) &&
+           strcmp(in->iformat->name, "hls") && strcmp(in->iformat->name, "dash");
+}
+
+/* The first packet after a step of a progressive http input, at t_us from
+ * the start: true when it shows a server that sends data from before the
+ * range asked for. Forwards a step goes beyond the byte of the keyframe it
+ * goes from: data before that keyframe cannot come from a server that
+ * answers right (2 s: audio muxed ahead of the video). From
+ * byte 0 or more than 10 s before the target as for a normal seek (http
+ * fake range); backwards more than 10 s and the step before it: a step at
+ * the mean rate of a recording with a varying rate lands before its target. */
+static int trick_landing(int64_t t_us)
+{
+    int64_t want = trickCheckUs;
+
+    trickCheckUs = AV_NOPTS_VALUE;
+    if (want < TRICK_FAKE_SHORT_US)
+        return 0;
+    if (trickCheckStepUs > 0)
+        return t_us < trickCheckKeyUs - 2 * AV_TIME_BASE || t_us < want - TRICK_FAKE_SHORT_US;
+    return t_us < want + trickCheckStepUs - TRICK_FAKE_SHORT_US;
+}
 #endif
 static bool g_zero_seek = false;
 /* absolute seek on the first keyframe at or after the target (ga) */
@@ -282,6 +476,10 @@ static void releaseSeekMutex()
 }
 
 #include "output_pacing.c"
+#include "live_preroll.c"
+
+/* used by the read thread only */
+static LivePreroll_t livePreroll;
 
 typedef int32_t (* Write_FN) (void  *, void *);
 
@@ -426,9 +624,134 @@ static int32_t flv2mpeg4_converter = 0;
 /* MISC Functions                */
 /* ***************************** */
 
-static void ffmpeg_silen_callback(void *avcl, int level, const char *fmt, va_list vl)
+/* A copy of text for a {"log":...} line: the query of every URL left out
+ * (tokens, signatures), quotes and backslashes escaped, no control
+ * characters, the line end taken off. */
+static void ffmpeg_log_note_text(char *out, size_t size, const char *in)
 {
-    return;
+    size_t n = 0;
+    int in_query = 0;
+
+    for (; *in && n + 2 < size; in++)
+    {
+        unsigned char c = (unsigned char)*in;
+        if (in_query)
+        {
+            if (c == ' ' || c == '\'' || c == '"' || c == '\n')
+                in_query = 0;
+            else
+                continue;
+        }
+        if (c == '?' )
+        {
+            in_query = 1;
+            continue;
+        }
+        if (c < 0x20)
+            continue;
+        if (c == '"' || c == '\\')
+            out[n++] = '\\';
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+}
+
+/* libavformat's http protocol is about to open its connection again (option
+ * reconnect, and in the live TS mode reconnect_at_eof / reconnect_streamed):
+ * "Will reconnect at <offset> in <n> second(s)[, error=<text>]." becomes
+ * {"reconnect":{"at":<offset>,"delay":<n>}} on stderr. Front ends see it
+ * without a debug level; a stream that is not seekable and starts again at
+ * byte 0 cannot be told from one that plays on by its PTS alone. */
+static int ffmpeg_log_reconnect(const char *line)
+{
+    const char *text = strstr(line, "Will reconnect at ");
+    unsigned long long at;
+    int delay;
+
+    if (!text || sscanf(text + 18, "%llu in %d", &at, &delay) != 2)
+        return 0;
+    E2iSendMsg("{\"reconnect\":{\"at\":%llu,\"delay\":%d}}\n", at, delay);
+    return 1;
+}
+
+/* An HTTP error or a segment that could not be opened, also without the
+ * debug levels: one {"log":...} line on stdout, with the last URL FFmpeg
+ * opened (without its query). The same text at most once in 5 s. */
+static void ffmpeg_log_note(int level, const char *line)
+{
+    static char opened[256];
+    static char last[512];
+    static int64_t last_ms;
+    char text[512];
+    struct timespec now;
+    int64_t now_ms;
+    const char *start = strstr(line, "Opening '");
+    const char *quote = start ? strchr(start + 9, '\'') : NULL;
+
+    if (level <= AV_LOG_WARNING && ffmpeg_log_reconnect(line))
+        return;
+
+    /* "[hls @ 0x...] Opening '<url>' for reading" */
+    if (quote)
+    {
+        size_t len = (size_t)(quote - (start + 9));
+        if (len >= sizeof(opened))
+            len = sizeof(opened) - 1;
+        memcpy(opened, start + 9, len);
+        opened[len] = '\0';
+        return;
+    }
+    if (level > AV_LOG_WARNING ||
+        !(strstr(line, "HTTP error") || strstr(line, "Failed to open segment") ||
+          strstr(line, "Failed to open fragment") || strstr(line, "Failed to open an initialization section") ||
+          strstr(line, "Unable to open")))
+        return;
+    ffmpeg_log_note_text(text, sizeof(text), line);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    if (!strcmp(text, last) && now_ms - last_ms < 5000)
+        return;
+    snprintf(last, sizeof(last), "%s", text);
+    last_ms = now_ms;
+    if (opened[0])
+    {
+        char url[300];
+        ffmpeg_log_note_text(url, sizeof(url), opened);
+        printf("{\"log\":\"ffmpeg: %s (last opened: %s)\"}\n", text, url);
+    }
+    else
+        printf("{\"log\":\"ffmpeg: %s\"}\n", text);
+    fflush(stdout);
+}
+
+/* The log callback of FFmpeg:
+ * - with AV_DEBUG_LEVEL its lines up to that level on stderr, as the default
+ *   callback writes them; with -L LOG_TIME each line starts with the time,
+ *   and at the verbose level (40) the http and tcp lines ("Starting
+ *   connection attempt", "Successfully connected", the requests, every
+ *   opened segment) show where the time of a slow segment went;
+ * - its warnings and errors in the ring of the last lines (log_ring_add());
+ * - HTTP errors and segments that could not be opened as {"log":...};
+ * - a new connection of the http input as {"reconnect":...}. */
+static void ffmpeg_log_callback(void *avcl, int level, const char *fmt, va_list vl)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int print_prefix = 1;
+    char line[1024];
+    int line_start;
+    int show = AV_DEBUG_LEVEL > 0 && level <= av_log_get_level();
+
+    if (!show && level > AV_LOG_INFO)
+        return;
+    pthread_mutex_lock(&lock);
+    line_start = print_prefix;
+    av_log_format_line2(avcl, level, fmt, vl, line, sizeof(line), &print_prefix);
+    if (show)
+        fprintf(stderr, "%s%s", line_start ? log_time_prefix() : "", line);
+    if (level <= AV_LOG_WARNING)
+        log_ring_add("ffmpeg: %s", line);
+    ffmpeg_log_note(level, line);
+    pthread_mutex_unlock(&lock);
 }
 
 void sel_program_id_set(const int32_t val)
@@ -788,21 +1111,148 @@ static uint32_t bitrate_audio_bytes;
 static int      bitrate_have_video;
 static int      bitrate_have_audio;
 
-static void bitrate_bytes_add(uint32_t *bytes, int *have, int size)
+/* The answer to "BR" is the bytes PLAYED, not read: the demuxer reads a
+ * local file far ahead of the playback (the decoder buffers of a Vu+ took a
+ * 40 s file within 5 s), the read counters then stood still and the front
+ * end measured 0 kbit/s. Each track keeps samples (last read PTS, read
+ * counter), one per 100 ms of PTS; "BR" gives the read counter of the last
+ * sample at or before the playback position. It goes on from its value
+ * across a seek, a jump back of the PTS (a discontinuity) and the samples
+ * that are cut away, and never goes back: the front end takes the
+ * difference of two readings modulo 2^32. */
+#define BITRATE_SAMPLES     2048
+#define BITRATE_SAMPLE_STEP 9000    /* 100 ms at 90 kHz */
+#define BITRATE_JUMP_BACK   90000   /* PTS going back by more: a discontinuity */
+
+typedef struct
 {
-    if (size <= 0)
-        return;
-    __atomic_store_n(bytes, __atomic_load_n(bytes, __ATOMIC_RELAXED) + (uint32_t)size, __ATOMIC_RELAXED);
-    __atomic_store_n(have, 1, __ATOMIC_RELAXED);
+    int64_t  pts;
+    uint32_t bytes;     /* read counter after the packets up to pts */
+} BitrateSample_t;
+
+typedef struct
+{
+    BitrateSample_t sample[BITRATE_SAMPLES];
+    unsigned int    head;   /* oldest sample */
+    unsigned int    count;
+    uint32_t        ref;    /* read counter at the last restart */
+    uint32_t        base;   /* played counter at the last restart */
+    uint32_t        last;   /* played counter last given */
+} BitratePlayed_t;
+
+static BitratePlayed_t bitratePlayed[2]; /* 0 video, 1 audio */
+static pthread_mutex_t bitratePlayedMutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* under bitratePlayedMutex: the samples start again from the read counter */
+static void bitrate_played_restart(BitratePlayed_t *b, uint32_t readBytes)
+{
+    b->head  = 0;
+    b->count = 0;
+    b->ref   = readBytes;
+    b->base  = b->last;
 }
 
-/* -1 for a track the stream has not had (yet) */
+/* the play thread, after a seek: the samples of the old position are void */
+static void bitrate_played_reset(void)
+{
+    pthread_mutex_lock(&bitratePlayedMutex);
+    bitrate_played_restart(&bitratePlayed[0], __atomic_load_n(&bitrate_video_bytes, __ATOMIC_RELAXED));
+    bitrate_played_restart(&bitratePlayed[1], __atomic_load_n(&bitrate_audio_bytes, __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&bitratePlayedMutex);
+}
+
+static void bitrate_played_add(BitratePlayed_t *b, int64_t pts, uint32_t before, uint32_t after)
+{
+    BitrateSample_t *last;
+
+    if (pts < 0)
+        return;
+    pthread_mutex_lock(&bitratePlayedMutex);
+    last = b->count ? &b->sample[(b->head + b->count - 1) % BITRATE_SAMPLES] : NULL;
+    if (last && pts < last->pts - BITRATE_JUMP_BACK)
+    {
+        bitrate_played_restart(b, before);
+        last = NULL;
+    }
+    if (last && pts < last->pts + BITRATE_SAMPLE_STEP)
+    {
+        last->bytes = after;
+    }
+    else
+    {
+        if (b->count == BITRATE_SAMPLES)
+        {
+            b->head = (b->head + 1) % BITRATE_SAMPLES;
+            b->count--;
+        }
+        b->sample[(b->head + b->count) % BITRATE_SAMPLES].pts = pts;
+        b->sample[(b->head + b->count) % BITRATE_SAMPLES].bytes = after;
+        b->count++;
+    }
+    pthread_mutex_unlock(&bitratePlayedMutex);
+}
+
+/* under bitratePlayedMutex: the played counter at the playback position pos
+ * (90 kHz), -1 if unknown (it stands then) */
+static uint32_t bitrate_played_at(BitratePlayed_t *b, int64_t pos)
+{
+    uint32_t value = b->last;
+    unsigned int i;
+
+    if (pos >= 0)
+    {
+        uint32_t readBytes = b->ref;
+
+        for (i = b->count; i > 0; i--)
+        {
+            const BitrateSample_t *s = &b->sample[(b->head + i - 1) % BITRATE_SAMPLES];
+            if (s->pts <= pos)
+            {
+                readBytes = s->bytes;
+                break;
+            }
+        }
+        value = b->base + (readBytes - b->ref);
+        /* never back (modulo 2^32): a position before the samples kept */
+        if ((int32_t)(value - b->last) < 0)
+            value = b->last;
+    }
+    b->last = value;
+    return value;
+}
+
+static void bitrate_bytes_add(uint32_t *bytes, int *have, BitratePlayed_t *played, int size)
+{
+    uint32_t before;
+
+    if (size <= 0)
+        return;
+    before = __atomic_load_n(bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(bytes, before + (uint32_t)size, __ATOMIC_RELAXED);
+    __atomic_store_n(have, 1, __ATOMIC_RELAXED);
+    bitrate_played_add(played, latestPts, before, before + (uint32_t)size);
+}
+
+/* bytes read: -1 for a track the stream has not had (yet) */
 void container_ffmpeg_get_bitrate_bytes(int64_t *video, int64_t *audio)
 {
     *video = __atomic_load_n(&bitrate_have_video, __ATOMIC_RELAXED) ?
              (int64_t)__atomic_load_n(&bitrate_video_bytes, __ATOMIC_RELAXED) : -1;
     *audio = __atomic_load_n(&bitrate_have_audio, __ATOMIC_RELAXED) ?
              (int64_t)__atomic_load_n(&bitrate_audio_bytes, __ATOMIC_RELAXED) : -1;
+}
+
+/* bytes played up to the playback position pos (90 kHz, -1 unknown), the
+ * answer to "BR": -1 for a track the stream has not had (yet) */
+void container_ffmpeg_get_played_bytes(int64_t pos, int64_t *video, int64_t *audio)
+{
+    int haveVideo = __atomic_load_n(&bitrate_have_video, __ATOMIC_RELAXED);
+    int haveAudio = __atomic_load_n(&bitrate_have_audio, __ATOMIC_RELAXED);
+
+    pthread_mutex_lock(&bitratePlayedMutex);
+    *video = haveVideo ? (int64_t)bitrate_played_at(&bitratePlayed[0], pos) : -1;
+    *audio = haveAudio ? (int64_t)bitrate_played_at(&bitratePlayed[1], pos) : -1;
+    pthread_mutex_unlock(&bitratePlayedMutex);
 }
 
 /* HDR type of the selected video stream, HEVC_HDR_*. The play thread finds it
@@ -878,6 +1328,37 @@ static void hevc_hdr_update(Context_t *context, AVStream *stream, const AVPacket
     {
         hevc_hdr_detector_feed(&hevcHdrDetector, packet->data, (size_t)packet->size);
         hevc_hdr_publish(context, hevc_hdr_detector_result(&hevcHdrDetector));
+    }
+}
+
+/* MPEG-TS stream_type 0x11 is AAC in LATM (ISO/IEC 13818-1). FFmpeg with
+ * the LOAS demuxer leaves its codec to probing. With the short analysis of
+ * a live stream the probe of such a track can end inside
+ * avformat_find_stream_info() only at its final flush (one PES packet, score
+ * 25): the probed codec goes to the stream and is then overwritten by the
+ * not updated codec context, codec none, type unknown, for good. The track
+ * is not added and the demuxer hands over whole PES packets of it.
+ * Seen on DVB-T2 Prima (CZ) via TVheadend: main audio 0xfca lost, only the
+ * audio description track 0xfcb played. With the codec set the parser of
+ * FFmpeg splits the PES into LOAS frames as for any LATM track. */
+static void mpegts_latm_codec_fix(AVFormatContext *avContext)
+{
+    uint32_t i;
+    if (!avContext || !avContext->iformat || strcmp(avContext->iformat->name, "mpegts"))
+        return;
+    for (i = 0; i < avContext->nb_streams; i++)
+    {
+        AVStream *stream = avContext->streams[i];
+        AVCodecParameters *par = get_codecpar(stream);
+        if (par->codec_id == AV_CODEC_ID_NONE && par->codec_tag == 0x11 &&
+            (par->codec_type == AVMEDIA_TYPE_UNKNOWN || par->codec_type == AVMEDIA_TYPE_DATA ||
+             par->codec_type == AVMEDIA_TYPE_AUDIO))
+        {
+            par->codec_type = AVMEDIA_TYPE_AUDIO;
+            par->codec_id = AV_CODEC_ID_AAC_LATM;
+            ffmpeg_printf(1, "stream %d (pid 0x%x): MPEG-TS type 0x11 without codec after the probe, set to AAC LATM\n",
+                          stream->index, stream->id);
+        }
     }
 }
 
@@ -1750,6 +2231,26 @@ static void audio_stream_info(AVStream *stream, AudioStreamInfo_t *info)
 #endif
 }
 
+/* The name of the default layout of a channel count ("stereo", "5.1"),
+ * "" if FFmpeg has none */
+static void audio_default_layout(int channels, char *buf, size_t size)
+{
+#if HAVE_CH_LAYOUT
+    AVChannelLayout layout;
+
+    av_channel_layout_default(&layout, channels);
+    if (layout.order == AV_CHANNEL_ORDER_UNSPEC || av_channel_layout_describe(&layout, buf, size) < 0)
+        buf[0] = '\0';
+    av_channel_layout_uninit(&layout);
+#else
+    int64_t layout = av_get_default_channel_layout(channels);
+
+    buf[0] = '\0';
+    if (layout)
+        av_get_channel_layout_string(buf, size, channels, layout);
+#endif
+}
+
 /* Profile and level as ffprobe and media players name them: "High@4.1",
  * "Main 10@5.1"; the profile alone if the level is unknown, "" without a
  * profile. */
@@ -1895,12 +2396,101 @@ static void video_live_reset(void)
 static pthread_mutex_t audio_live_mutex    = PTHREAD_MUTEX_INITIALIZER;
 static int32_t         audio_live_track_id = -1;
 static int             audio_live_channels = 0;   /* of the decoded frames or the passthrough frame headers, 0 = unknown */
+static int             audio_live_rate     = 0;   /* of the passthrough frame headers (ADTS), 0 = unknown */
 static int             audio_live_atmos    = -1;  /* E-AC-3: -1 unknown, 0 no, 1 yes */
 static AudioStreamInfo_t audio_live_stream;       /* of the stream now */
 static int             audio_live_gen      = 0;   /* counts the changes of the values above */
+static int             audio_live_change_gen = 0; /* of them, those of more than the bit rate */
 /* demuxer thread only */
 static unsigned int    audio_live_atmos_pos = 0;
 static unsigned int    audio_live_atmos_neg = 0;
+
+/* The values above are those of the packets READ; the demuxer reads a local
+ * file up to 30 s ahead of the playback. A change waits here with the PTS of
+ * the packet that brought it until the playback position passes that PTS;
+ * a_c and a_l give the values of audio_live_played. */
+typedef struct
+{
+    int64_t           pts;      /* INVALID_PTS_VALUE: given at once */
+    int32_t           track_id;
+    int               channels;
+    int               rate;
+    int               atmos;
+    AudioStreamInfo_t stream;
+} AudioLiveState_t;
+
+#define AUDIO_LIVE_PENDING   32
+/* a change further ahead of the position (a PTS jump) is given at once */
+#define AUDIO_LIVE_AHEAD_MAX (INT64_C(120) * 90000)
+
+static AudioLiveState_t audio_live_pending[AUDIO_LIVE_PENDING];
+static unsigned int     audio_live_pending_head  = 0;
+static unsigned int     audio_live_pending_count = 0;
+static AudioLiveState_t audio_live_played = { INVALID_PTS_VALUE, -1, 0, 0, -1, { 0 } };
+static int64_t          audio_live_play_pos = -1;  /* 90 kHz, -1 unknown: the changes at once */
+static int64_t          audio_live_read_pts = INVALID_PTS_VALUE; /* demuxer thread: the packet now */
+
+/* under audio_live_mutex: the oldest change waiting becomes the one given */
+static void audio_live_apply_one(void)
+{
+    audio_live_played = audio_live_pending[audio_live_pending_head];
+    audio_live_pending_head = (audio_live_pending_head + 1) % AUDIO_LIVE_PENDING;
+    --audio_live_pending_count;
+    ++audio_live_gen;
+    ++audio_live_change_gen;
+}
+
+/* under audio_live_mutex: the changes the playback has reached */
+static void audio_live_apply(void)
+{
+    while (audio_live_pending_count)
+    {
+        const AudioLiveState_t *s = &audio_live_pending[audio_live_pending_head];
+
+        if (audio_live_play_pos >= 0 && s->pts != (int64_t)INVALID_PTS_VALUE)
+        {
+            int64_t ahead = pts_clock_difference(s->pts, audio_live_play_pos);
+
+            if (ahead > 0 && ahead <= AUDIO_LIVE_AHEAD_MAX)
+                break;
+        }
+        audio_live_apply_one();
+    }
+}
+
+/* under audio_live_mutex: the values read now wait for the PTS pts */
+static void audio_live_queue(int64_t pts)
+{
+    AudioLiveState_t *s;
+
+    if (audio_live_pending_count == AUDIO_LIVE_PENDING)
+        audio_live_apply_one();
+    s = &audio_live_pending[(audio_live_pending_head + audio_live_pending_count) % AUDIO_LIVE_PENDING];
+    s->pts      = pts;
+    s->track_id = audio_live_track_id;
+    s->channels = audio_live_channels;
+    s->rate     = audio_live_rate;
+    s->atmos    = audio_live_atmos;
+    s->stream   = audio_live_stream;
+    ++audio_live_pending_count;
+}
+
+/* The command thread: the playback position (90 kHz), -1 if unknown. */
+void container_ffmpeg_audio_live_position(int64_t pos)
+{
+    pthread_mutex_lock(&audio_live_mutex);
+    audio_live_play_pos = pos;
+    pthread_mutex_unlock(&audio_live_mutex);
+}
+
+/* The demuxer thread after a seek: what waits was read for the old position */
+static void audio_live_seek(void)
+{
+    pthread_mutex_lock(&audio_live_mutex);
+    while (audio_live_pending_count)
+        audio_live_apply_one();
+    pthread_mutex_unlock(&audio_live_mutex);
+}
 
 /* Changes when a value of container_ffmpeg_audio_live_info() has changed. */
 int container_ffmpeg_audio_info_gen(void)
@@ -1908,9 +2498,45 @@ int container_ffmpeg_audio_info_gen(void)
     int gen;
 
     pthread_mutex_lock(&audio_live_mutex);
+    audio_live_apply();
     gen = audio_live_gen;
     pthread_mutex_unlock(&audio_live_mutex);
     return gen;
+}
+
+/* Changes when a value other than the bit rate has changed, which moves
+ * with every packet of a stream that is read: the trigger of a_c without a
+ * request. */
+int container_ffmpeg_audio_info_change_gen(void)
+{
+    int gen;
+
+    pthread_mutex_lock(&audio_live_mutex);
+    audio_live_apply();
+    gen = audio_live_change_gen;
+    pthread_mutex_unlock(&audio_live_mutex);
+    return gen;
+}
+
+/* under audio_live_mutex: one more change, of more than the bit rate or not.
+ * The bit rate (the running mean of the parser) is given as read. */
+static void audio_live_changed(int not_only_bit_rate)
+{
+    if (not_only_bit_rate)
+    {
+        audio_live_queue(audio_live_read_pts);
+        return;
+    }
+    if (audio_live_played.track_id == audio_live_track_id)
+        audio_live_played.stream.bit_rate = audio_live_stream.bit_rate;
+    ++audio_live_gen;
+}
+
+/* 1 if a and b differ in more than the bit rate */
+static int audio_stream_info_differs(const AudioStreamInfo_t *a, const AudioStreamInfo_t *b)
+{
+    return a->sample_rate != b->sample_rate || a->bits_per_sample != b->bits_per_sample ||
+           strcmp(a->channel_layout, b->channel_layout) != 0;
 }
 
 /* For the audio manager. Returns 0 if track_id is not the track that plays.
@@ -1925,15 +2551,22 @@ int container_ffmpeg_audio_live_info(int32_t track_id, int *channels, const char
     int ret = 0;
 
     pthread_mutex_lock(&audio_live_mutex);
-    if (track_id >= 0 && track_id == audio_live_track_id)
+    audio_live_apply();
+    if (track_id >= 0 && track_id == audio_live_played.track_id)
     {
-        *channels    = audio_live_channels;
-        *info        = audio_live_stream;
-        *description = audio_live_atmos == 1 ? AUDIO_DESC_EAC3_ATMOS :
-                       (audio_live_atmos == 0 ? AUDIO_DESC_EAC3 : NULL);
+        *channels    = audio_live_played.channels;
+        *info        = audio_live_played.stream;
+        *description = audio_live_played.atmos == 1 ? AUDIO_DESC_EAC3_ATMOS :
+                       (audio_live_played.atmos == 0 ? AUDIO_DESC_EAC3 : NULL);
+        if (info->sample_rate <= 0)
+            info->sample_rate = audio_live_played.rate;
         ret = 1;
     }
     pthread_mutex_unlock(&audio_live_mutex);
+    /* codec parameters without a layout (MPEG-TS read with little probing):
+     * the default layout of the channel count of the frames */
+    if (ret && !info->channel_layout[0] && *channels > 0)
+        audio_default_layout(*channels, info->channel_layout, sizeof(info->channel_layout));
     return ret;
 }
 
@@ -2109,6 +2742,18 @@ static unsigned int adts_packet_channels(const uint8_t *data, size_t size)
     return config == 7 ? 8 : 0;
 }
 
+/* ADTS header: the sample rate, 0 if not an ADTS frame or no rate */
+static int adts_packet_rate(const uint8_t *data, size_t size)
+{
+    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    unsigned int index;
+
+    if (!data || size < 7 || data[0] != 0xFF || (data[1] & 0xF6) != 0xF0)
+        return 0;
+    index = (data[2] >> 2) & 0x0F;
+    return index < sizeof(rates) / sizeof(rates[0]) ? rates[index] : 0;
+}
+
 /* a change is taken after this many packets in a row with the new count */
 #define AUDIO_HEADER_CHANNELS_CONFIRM 3
 
@@ -2118,6 +2763,7 @@ static unsigned int audio_header_candidate = 0;
 static unsigned int audio_header_count     = 0;
 
 static void audio_live_frame(int32_t track_id, int channels);
+static void audio_live_header_rate(int32_t track_id, int rate);
 
 /* Called for every packet of the audio track that plays when it is passed
  * on to the receiver (not decoded or transcoded here). */
@@ -2129,7 +2775,10 @@ static void audio_live_header_channels(int32_t track_id, AVStream *stream, const
     if (codec_id == AV_CODEC_ID_AC3 || codec_id == AV_CODEC_ID_EAC3)
         channels = ac3_packet_channels(data, size);
     else if (codec_id == AV_CODEC_ID_AAC)
+    {
         channels = adts_packet_channels(data, size);
+        audio_live_header_rate(track_id, adts_packet_rate(data, size));
+    }
 
     if (track_id != audio_header_track_id)
     {
@@ -2169,16 +2818,21 @@ static void audio_live_packet(int32_t track_id, AVStream *stream, const uint8_t 
     {
         audio_live_track_id  = track_id;
         audio_live_channels  = 0;
+        audio_live_rate      = 0;
         audio_live_atmos     = -1;
         audio_live_atmos_pos = 0;
         audio_live_atmos_neg = 0;
         audio_live_stream    = info;
-        ++audio_live_gen;
+        /* another track: what waits was the old one; the new one at once */
+        audio_live_pending_count = 0;
+        audio_live_queue(INVALID_PTS_VALUE);
     }
     else if (memcmp(&info, &audio_live_stream, sizeof(info)))
     {
+        int more = audio_stream_info_differs(&info, &audio_live_stream);
+
         audio_live_stream    = info;
-        ++audio_live_gen;
+        audio_live_changed(more);
     }
 
     if (is_eac3)
@@ -2207,7 +2861,7 @@ static void audio_live_packet(int32_t track_id, AVStream *stream, const uint8_t 
             changed = 1;
         }
         if (changed)
-            ++audio_live_gen;
+            audio_live_changed(1);
     }
     pthread_mutex_unlock(&audio_live_mutex);
 
@@ -2227,7 +2881,7 @@ static void audio_live_frame(int32_t track_id, int channels)
     {
         old = audio_live_channels;
         audio_live_channels = channels;
-        ++audio_live_gen;
+        audio_live_changed(1);
     }
     else
     {
@@ -2237,6 +2891,19 @@ static void audio_live_frame(int32_t track_id, int channels)
 
     if (channels)
         ffmpeg_printf(10, "audio track %d: %d channels (before: %d)\n", (int)track_id, channels, old);
+}
+
+/* The sample rate of the frame headers of passthrough audio (ADTS), for a
+ * stream whose codec parameters have none (MPEG-TS read with little probing). */
+static void audio_live_header_rate(int32_t track_id, int rate)
+{
+    pthread_mutex_lock(&audio_live_mutex);
+    if (track_id == audio_live_track_id && rate > 0 && rate != audio_live_rate)
+    {
+        audio_live_rate = rate;
+        audio_live_changed(1);
+    }
+    pthread_mutex_unlock(&audio_live_mutex);
 }
 
 static int64_t doCalcPts(int64_t start_time, const AVRational time_base, int64_t pts)
@@ -2531,7 +3198,8 @@ static int network_read_retry(int64_t start, int64_t now)
  * or closed before the answer (AVERROR_EOF).
  * At most OPEN_HTTP_ATTEMPTS in all, after a pause of OPEN_HTTP_RETRY_PAUSE_MS
  * times the attempt, and no new attempt once the first one started more than
- * the http timeout (-T, 10 s by default, at least that) ago. */
+ * the http timeout (-T, 10 s by default, at least that) ago, except one more
+ * after a timeout (ETIMEDOUT: the server sent nothing). */
 #define OPEN_HTTP_ATTEMPTS        3
 #define OPEN_HTTP_RETRY_PAUSE_MS  500
 #define OPEN_HTTP_RETRY_WINDOW_MS 10000
@@ -2608,6 +3276,87 @@ static int fast_http_ts_seek(AVFormatContext *av, int64_t relative_us)
     if (target < 0)
         return -1;
     return avformat_seek_file(av, -1, INT64_MIN, target, INT64_MAX, AVSEEK_FLAG_BYTE);
+}
+
+/* An http(s) server that answers a Range with 206 and the Content-Range
+ * asked for, but sends the data from an earlier byte (an Xtream catch-up
+ * server behind a redirect sends from the start of the minute the range
+ * falls in, the first minute from byte 0): a seek played up to a minute
+ * before the target, a seek in the first minute the start of the file.
+ * The first packet after a seek tells: far before the target, the packets
+ * up to the target are dropped, up to a video keyframe at or after it. */
+#define FAKE_RANGE_MIN_TARGET_US (10 * AV_TIME_BASE) /* a target this far from the start is checked */
+#define FAKE_RANGE_START_US      (3 * AV_TIME_BASE)  /* a first packet this close to the start: read from byte 0 */
+#define FAKE_RANGE_SHORT_US      (10 * AV_TIME_BASE) /* a first packet this far before the target: read on to it */
+
+/* All times count from the start of the input (its start_time). */
+typedef struct
+{
+    int64_t checkUs;      /* the target of the seek to check, AV_NOPTS_VALUE: none */
+    int64_t skipUntilUs;  /* packets before it are dropped, AV_NOPTS_VALUE: none */
+    int     skipWaitKey;  /* then also the video up to a keyframe */
+} FakeRange_t;
+
+static FakeRange_t fakeRange;
+
+static void fake_range_reset(FakeRange_t *f)
+{
+    f->checkUs = f->skipUntilUs = AV_NOPTS_VALUE;
+    f->skipWaitKey = 0;
+}
+
+/* a progressive http(s) input: not HLS or DASH, which seek by segments */
+static int fake_range_input(const AVFormatContext *av)
+{
+    return av && av->iformat && url_is_http(av->url) &&
+           strcmp(av->iformat->name, "hls") && strcmp(av->iformat->name, "dash");
+}
+
+/* a seek of the first context to target_us: its first packet is checked */
+static void fake_range_seek(FakeRange_t *f, int64_t target_us, int checked_input)
+{
+    fake_range_reset(f);
+    if (checked_input && target_us >= FAKE_RANGE_MIN_TARGET_US)
+        f->checkUs = target_us;
+}
+
+/* A packet of the first context at t_us (AV_NOPTS_VALUE: no time): 0 keep
+ * it, 1 drop it, 2 drop it and read again from byte 0: the start of the
+ * file came, and the answer ends the length of the range after where it
+ * starts, before a target in the second half of a server that sends byte 0
+ * for any range. have_video: the input has a video track to wait for a
+ * keyframe of. */
+static int fake_range_packet(FakeRange_t *f, int64_t t_us,
+                             int have_video, int is_video, int is_key)
+{
+    if (t_us == AV_NOPTS_VALUE)
+        return f->skipUntilUs != AV_NOPTS_VALUE;
+    if (f->checkUs != AV_NOPTS_VALUE)
+    {
+        int fromStart = t_us < FAKE_RANGE_START_US;
+
+        if (fromStart || t_us < f->checkUs - FAKE_RANGE_SHORT_US)
+        {
+            ffmpeg_err("seek to %"PRId64" us landed at %"PRId64" us: the server sent "
+                       "data before the range, reads on to the target%s\n",
+                       f->checkUs, t_us, fromStart ? " from byte 0" : "");
+            f->skipUntilUs = f->checkUs;
+            f->skipWaitKey = 1;
+        }
+        f->checkUs = AV_NOPTS_VALUE;
+        if (fromStart)
+            return 2;
+    }
+    if (f->skipUntilUs == AV_NOPTS_VALUE)
+        return 0;
+    if (t_us < f->skipUntilUs)
+        return 1;
+    if (f->skipWaitKey && have_video && (!is_video || !is_key))
+        return 1;
+    ffmpeg_printf(10, "read on to %"PRId64" us\n", t_us);
+    f->skipUntilUs = AV_NOPTS_VALUE;
+    f->skipWaitKey = 0;
+    return 0;
 }
 
 static char *json_escape_metadata(const char *text)
@@ -3491,7 +4240,12 @@ static void FFMPEGThread(Context_t *context)
     char *lastRadioMessage[IPTV_AV_CONTEXT_MAX_NUM] = {NULL, NULL};
     int pcm_export_failed = 0;
     dashAudioResetPending = 0;
+#ifdef HAVE_KEYFRAME_TRICK
+    trickUnwindable = false;
+    trickHold = false;
+#endif
     ls_default = STB_DREAMBOX == GetSTBType();
+    fake_range_reset(&fakeRange);
     ptsClock.preserve_timeline = context->playback->isDash;
     pts_clock_reset(&ptsClock, 0);
     if (avContextTab[0] && (use_custom_io[0] || avContextTab[0]->duration > 0) &&
@@ -3499,6 +4253,35 @@ static void FFMPEGThread(Context_t *context)
     {
         ptsClock.base = av_rescale_q(avContextTab[0]->start_time, AV_TIME_BASE_Q, (AVRational){1, 90000});
         ptsClock.base_ready = 1;
+#if LIBAVFORMAT_VERSION_MAJOR >= 63
+        /* FFmpeg 9 counts the start of an audio track after its encoder
+         * priming (initial_padding, 256 samples of E-AC-3 / AC-3 in MKV and
+         * MP4): start_time is 0, the first packets still start before it.
+         * FFmpeg 6 had them in start_time (-5 ms). Without the priming the
+         * first DD+ frame got a negative PTS and went to the decoder without
+         * one, the rest 5 ms earlier than with FFmpeg 6: silent DD+ / Atmos
+         * files on the Vu+ Ultimo 4K. The base goes back by the priming,
+         * the timing of FFmpeg 6. */
+        {
+            unsigned int i;
+            for (i = 0; i < avContextTab[0]->nb_streams; i++)
+            {
+                AVStream *st = avContextTab[0]->streams[i];
+                AVCodecParameters *par = st->codecpar;
+                int64_t first;
+
+                if (par->codec_type != AVMEDIA_TYPE_AUDIO || par->initial_padding <= 0 ||
+                    par->sample_rate <= 0 || st->start_time == AV_NOPTS_VALUE)
+                    continue;
+                /* in the time base of the track, as its packets (MKV: ms) */
+                first = av_rescale_q(st->start_time -
+                                     av_rescale_q(par->initial_padding, (AVRational){1, par->sample_rate}, st->time_base),
+                                     st->time_base, (AVRational){1, 90000});
+                if (first < ptsClock.base)
+                    ptsClock.base = first;
+            }
+        }
+#endif
     }
     if (avContextTab[0])
         ffmpeg_printf(10, "playback timing: duration_us=%"PRId64" start_us=%"PRId64
@@ -3636,6 +4419,13 @@ static void FFMPEGThread(Context_t *context)
     UpdateTracksFn awaitAudio = lateAudioUpdate;
     int startAudio = 0;
     int8_t isWaitingForFinish = 0;
+    ReadAtEndSet(0);
+    /* a live http TS: the first seconds go to the decoder at once */
+    if (avContextTab[0] && !avContextTab[1] &&
+        live_preroll_wanted(avContextTab[0], context->playback->isTSLiveMode, use_custom_io[0]))
+        live_preroll_start(&livePreroll, avContextTab[0], av_gettime_relative() / 1000);
+    else
+        live_preroll_drop(&livePreroll);
     while ( context && context->playback && context->playback->isPlaying )
     {
         /* When user press PAUSE we call pause on AUDIO and VIDEO decoders,
@@ -3689,6 +4479,12 @@ static void FFMPEGThread(Context_t *context)
             }
         }
 
+#ifdef HAVE_KEYFRAME_TRICK
+        /* the read lock is taken again at once while packets are dropped:
+         * a trick command waiting for the write lock gets it now */
+        if (__atomic_load_n(&trickCmdWaiting, __ATOMIC_SEQ_CST))
+            usleep(2000);
+#endif
         getMutex(__FILE__, __FUNCTION__,__LINE__);
 
         /* The stamp of what is read in this round, taken before the test of
@@ -3722,6 +4518,9 @@ static void FFMPEGThread(Context_t *context)
             seek_from_pts = g_seek_from_pts;
             seek_offset_us = g_seek_offset_us;
             g_do_seek_target_seconds = false;
+#ifdef HAVE_KEYFRAME_TRICK
+            trickHold = false;
+#endif
         }
         releaseSeekMutex();
 
@@ -3735,6 +4534,12 @@ static void FFMPEGThread(Context_t *context)
         }
         if (do_seek_target_seconds || do_seek_target_bytes)
         {
+            /* "BR": what was read for the old position is not played */
+            bitrate_played_reset();
+            /* what the start buffer holds is of the old position */
+            live_preroll_drop(&livePreroll);
+            /* a_c: the changes read for the old position at once */
+            audio_live_seek();
             /* The read again of a live TS (-v) goes on with its clock: the
              * stream goes on, what is read twice is skipped by its DTS. A
              * reset there put the DTS behind the last one written. */
@@ -3744,6 +4549,7 @@ static void FFMPEGThread(Context_t *context)
                 lastVideoDts = lastAudioDts = -1;
             }
             isWaitingForFinish = 0;
+            ReadAtEndSet(0);
             seek_finish_timeout();
             if (do_seek_target_seconds)
             {
@@ -3781,6 +4587,12 @@ static void FFMPEGThread(Context_t *context)
                         if (avContextTab[i]->start_time != AV_NOPTS_VALUE)
                         {
                             target_us = av_sat_add64(target_us, avContextTab[i]->start_time);
+                        }
+                        if (i == 0)
+                        {
+                            /* a server that sends data before the range: see fake_range_packet() */
+                            fake_range_seek(&fakeRange, relative_us,
+                                            !zero_seek && !use_custom_io[0] && fake_range_input(avContextTab[0]));
                         }
                         if (!(zero_seek && !use_custom_io[i] && avContextTab[i]->duration <= 0) &&
                             (zero_seek || seek_after || fast_http_ts_seek(avContextTab[i], relative_us) < 0))
@@ -3835,8 +4647,13 @@ static void FFMPEGThread(Context_t *context)
             currentAudioPts = -1;
             latestPts = 0;
             latest_pts_publish();
+#ifdef HAVE_KEYFRAME_TRICK
 #ifdef HAVE_DREAMNEXTGEN
             seekWaitVideoKey = true;
+#else
+            /* a trick step may have been waiting */
+            seekWaitVideoKey = false;
+#endif
             seekVideoKeyPts = INVALID_PTS_VALUE;
             seekVideoSkipped = 0;
 #endif
@@ -3869,7 +4686,20 @@ static void FFMPEGThread(Context_t *context)
 #endif
         }
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
+        if (trickHold)
+        {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            /* a front end that does not seek after the end: on after 2 s */
+            if ((int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec < trickHoldNs)
+            {
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                usleep(5000);
+                continue;
+            }
+            trickHold = false;
+        }
         if (trickSpeed && trickStep && avContextTab[0])
         {
             struct timespec ts;
@@ -3883,16 +4713,69 @@ static void FFMPEGThread(Context_t *context)
             int64_t key = av_rescale(trickKeyPts, AV_TIME_BASE, 90000);
             /* a GOP longer than the step lands on the same keyframe: the step
              * doubles until the next one is in reach */
-            int64_t target = key + av_rescale((int64_t)trickSpeed * TRICK_STEP_90K * (1LL << trickMiss), AV_TIME_BASE, 90000);
+            int64_t step90 = (int64_t)trickSpeed * TRICK_STEP_90K * (1LL << trickMiss);
+            int64_t target = key + av_rescale(step90, AV_TIME_BASE, 90000);
+            /* forwards a seek can land far short of the target (the binary
+             * search of MPEG-TS with its cached index): keyframes before
+             * half the step are read over */
+            trickReadOnPts = trickSpeed > 0 ? trickKeyPts + step90 / 2 : INVALID_PTS_VALUE;
+            /* the step of a progressive http input is checked, see trick_landing() */
+            trickCheckUs = AV_NOPTS_VALUE;
+            trickCheckKeyUs = key;
+            trickCheckStepUs = target - key;
             if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
             {
                 key += avContextTab[0]->start_time;
                 target += avContextTab[0]->start_time;
             }
-            /* the next keyframe in the direction, not the last one again */
-            int ret = trickSpeed > 0 ?
-                avformat_seek_file(avContextTab[0], -1, key + 1, target, INT64_MAX, 0) :
-                avformat_seek_file(avContextTab[0], -1, INT64_MIN, target, key - 1, 0);
+            AVFormatContext *in = avContextTab[0];
+            /* MPEG-TS and PS find a time by a binary search over their
+             * timestamps; backwards it can land after the target, even
+             * after the last keyframe. After a seek that found no keyframe
+             * in the direction they go by the bytes of the step at the
+             * mean rate, and so when a time seek fails; over http from the
+             * start (a binary search there is a request for each probe). */
+            int bytesOk = trick_bytes_ok(in);
+            int ret = -1;
+            if (!trickUseBytes || !bytesOk)
+            {
+                /* the next keyframe in the direction, not the last one again */
+                ret = trickSpeed > 0 ?
+                    avformat_seek_file(in, -1, key + 1, target, INT64_MAX, 0) :
+                    avformat_seek_file(in, -1, INT64_MIN, target, key - 1, 0);
+                ffmpeg_printf(10, "trick: seek from %"PRId64" to %"PRId64" us: %d\n", key, target, ret);
+                if (ret >= 0 && trickHttp)
+                    trickCheckUs = trickCheckKeyUs + trickCheckStepUs;
+            }
+            if (ret < 0 && bytesOk)
+            {
+                int64_t size = avio_size(in->pb);
+                int64_t rate = in->bit_rate > 0 ? in->bit_rate / 8 :
+                               (size > 0 && in->duration > 0 ? av_rescale(size, AV_TIME_BASE, in->duration) : 0);
+                if (rate > 0)
+                {
+                    /* from the last keyframe, at the start from the one read
+                     * before the picture on screen (else from the position
+                     * on screen at the mean rate) */
+                    int64_t from = trickKeyPos >= 0 ? trickKeyPos : av_rescale(trickKeyPts, rate, 90000);
+                    int64_t pos = from + av_rescale(step90, rate, 90000);
+                    if (pos < 0 && from > 0)
+                        pos = 0;
+                    ret = -1;
+                    if (pos >= 0 && (size <= 0 || pos < size))
+                    {
+                        ret = avformat_seek_file(in, -1, INT64_MIN, pos, INT64_MAX, AVSEEK_FLAG_BYTE);
+                        ffmpeg_printf(10, "trick: seek from byte %"PRId64" to %"PRId64": %d\n", from, pos, ret);
+                    }
+                    /* checked from the keyframe of the byte it went from;
+                     * a position at the mean rate can be far off: not */
+                    if (ret >= 0 && trickHttp && trickKeyPos >= 0 && trickKeyPosPts != INVALID_PTS_VALUE)
+                    {
+                        trickCheckKeyUs = av_rescale(trickKeyPosPts, AV_TIME_BASE, 90000);
+                        trickCheckUs = trickCheckKeyUs + trickCheckStepUs;
+                    }
+                }
+            }
             if (ret < 0)
             {
                 /* the end or the start: the last picture stays */
@@ -3902,11 +4785,17 @@ static void FFMPEGThread(Context_t *context)
                 releaseMutex(__FILE__, __FUNCTION__,__LINE__);
                 continue;
             }
+            /* as after any seek: the clock would take the jump for a
+             * discontinuity of the stream (MPEG-TS) and carry the PTS on */
+            pts_clock_reset(&ptsClock, 1);
+            lastVideoDts = lastAudioDts = -1;
             trickStep = false;
+            trickSought = true;
             seekWaitVideoKey = true;
             seekVideoKeyPts = INVALID_PTS_VALUE;
             seekVideoSkipped = 0;
             isWaitingForFinish = 0;
+            ReadAtEndSet(0);
         }
 #endif
 
@@ -3951,7 +4840,7 @@ static void FFMPEGThread(Context_t *context)
             {
                 cAVIdx = 0;
             }
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
             /* the keyframes come from the video context */
             if (trickSpeed)
             {
@@ -3970,7 +4859,17 @@ static void FFMPEGThread(Context_t *context)
         {
             readStallStartMs = read_stall_now_ms();
             readStallActiveMs = readStallLimitMs[cAVIdx];
-            ffmpegStatus = av_read_frame(avContextTab[cAVIdx], &packet);
+            ffmpegStatus = cAVIdx == 0 && livePreroll.state != LIVE_PREROLL_OFF ?
+                live_preroll_read(&livePreroll, avContextTab[0], &packet,
+                                  av_gettime_relative() / 1000, av_read_frame) :
+                av_read_frame(avContextTab[cAVIdx], &packet);
+            if (ffmpegStatus == LIVE_PREROLL_PENDING)
+            {
+                /* held for the start buffer: the next one */
+                readStallActiveMs = 0;
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                continue;
+            }
             if (ffmpegStatus < 0 && readStallActiveMs &&
                 read_stall_now_ms() - readStallStartMs > readStallActiveMs)
             {
@@ -4048,7 +4947,66 @@ static void FFMPEGThread(Context_t *context)
 
             ffmpeg_printf(200, "packet.size %d - index %d\n", packet.size, pid);
 
-#ifdef HAVE_DREAMNEXTGEN
+            /* a server that sends data before the range of a seek: see fake_range_packet() */
+            if (cAVIdx == 0 && avContextTab[0]->streams[packet.stream_index]->discard != AVDISCARD_ALL)
+            {
+                AVStream *st = avContextTab[0]->streams[packet.stream_index];
+                int64_t ts = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
+                int64_t t_us = AV_NOPTS_VALUE;
+
+                if (ts != AV_NOPTS_VALUE)
+                {
+                    t_us = av_rescale_q(ts, st->time_base, AV_TIME_BASE_Q);
+                    if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
+                        t_us -= avContextTab[0]->start_time;
+                }
+                int fakeRangeDrop = fake_range_packet(&fakeRange, t_us, videoTrack != NULL && videoTrack->AVIdx == 0,
+                                                      packet_matches_track(videoTrack, 0, st),
+                                                      (packet.flags & AV_PKT_FLAG_KEY) != 0);
+                if (fakeRangeDrop)
+                {
+                    wrapped_packet_unref(&packet);
+                    if (fakeRangeDrop == 2 &&
+                        avformat_seek_file(avContextTab[0], -1, INT64_MIN, 0, INT64_MAX, AVSEEK_FLAG_BYTE) < 0)
+                        ffmpeg_err("seek to the start failed\n");
+                    releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                    continue;
+                }
+            }
+
+#ifdef HAVE_KEYFRAME_TRICK
+            if (trickSpeed && trickSought && trickCheckUs != AV_NOPTS_VALUE && cAVIdx == 0)
+            {
+                AVStream *st = avContextTab[0]->streams[packet.stream_index];
+                int64_t t = packet.pts != AV_NOPTS_VALUE ? packet.pts : packet.dts;
+
+                if (t != AV_NOPTS_VALUE)
+                {
+                    int64_t want = trickCheckUs;
+
+                    t = av_rescale_q(t, st->time_base, AV_TIME_BASE_Q);
+                    if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
+                        t -= avContextTab[0]->start_time;
+                    if (trick_landing(t))
+                    {
+                        /* every step lands at the same place again: the
+                         * picture on screen stays, c plays on there; the
+                         * input is not wound any more */
+                        ffmpeg_err("trick: step to %"PRId64" us landed at %"PRId64" us: the server sent data "
+                                   "before the range, this input is not wound\n", want, t);
+                        trickUnwindable = true;
+                        trickDueNs = INT64_MAX;
+                        trickStep = true;
+                        trickSought = false;
+                        E2iSendMsg("{\"PLAYBACK_TRICK_FAILED\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                        if (ffmpeg_trick_lost_cb)
+                            ffmpeg_trick_lost_cb();
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                }
+            }
             if (trickSpeed && !packet_matches_track(videoTrack, cAVIdx, avContextTab[cAVIdx]->streams[packet.stream_index]))
             {
                 wrapped_packet_unref(&packet);
@@ -4060,7 +5018,7 @@ static void FFMPEGThread(Context_t *context)
             if (packet_matches_track(videoTrack, cAVIdx,
                                      avContextTab[cAVIdx]->streams[packet.stream_index]))
             {
-                bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, packet.size);
+                bitrate_bytes_add(&bitrate_video_bytes, &bitrate_have_video, &bitratePlayed[0], packet.size);
                 hevc_hdr_update(context, avContextTab[cAVIdx]->streams[packet.stream_index], &packet);
                 video_live_packet(context, videoTrack, avContextTab[cAVIdx]->streams[packet.stream_index]);
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(56, 34, 100)
@@ -4143,7 +5101,11 @@ static void FFMPEGThread(Context_t *context)
                         update_max_injected_pts(latestPts);
                     }
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
+                    if (!trickSpeed && cAVIdx == 0 && (packet.flags & AV_PKT_FLAG_KEY) && packet.pos >= 0)
+                    {
+                        read_key_add(pts, packet.pos);
+                    }
                     if (seekWaitVideoKey)
                     {
                         if (!(packet.flags & AV_PKT_FLAG_KEY))
@@ -4193,14 +5155,28 @@ static void FFMPEGThread(Context_t *context)
 
                     ffmpeg_printf(200, "VideoTrack index = %d %"PRId64"\n",pid, currentVideoPts);
 
-#ifdef HAVE_DREAMNEXTGEN
-                    if (trickSpeed && pts != INVALID_PTS_VALUE &&
-                        (trickSpeed > 0 ? pts <= trickKeyPts : pts >= trickKeyPts) && trickKeyPts != trickAnchorPts)
+#ifdef HAVE_KEYFRAME_TRICK
+                    if (trickSpeed && !trickSought)
                     {
-                        /* not beyond the last keyframe: the next seek goes further,
-                         * at the start or the end the last picture stays */
+                        /* read before the start or the last step: not from a seek of the trick play */
+                        ffmpeg_printf(20, "trick: packet %"PRId64" from before the seek dropped\n", pts);
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                    if (trickSpeed && pts != INVALID_PTS_VALUE &&
+                        (trickSpeed > 0 ? pts <= trickKeyPts : pts >= trickKeyPts))
+                    {
+                        /* not beyond the last keyframe (at the start: the picture
+                         * on screen): the next seek goes further, by bytes where
+                         * that is possible, at the start or the end the last
+                         * picture stays */
+                        ffmpeg_printf(10, "trick: keyframe %"PRId64" not beyond %"PRId64"\n", pts, trickKeyPts);
                         trickStep = true;
-                        if (++trickMiss > 8)
+                        trickUseBytes = true;
+                        if (trickMiss < 12)
+                            trickMiss++;
+                        if (++trickMissRun > 8)
                         {
                             ffmpeg_printf(10, "trick: no keyframe beyond %"PRId64"\n", trickKeyPts);
                             trickDueNs = INT64_MAX;
@@ -4210,23 +5186,53 @@ static void FFMPEGThread(Context_t *context)
                         releaseMutex(__FILE__, __FUNCTION__,__LINE__);
                         continue;
                     }
+                    if (trickSpeed > 0 && pts != INVALID_PTS_VALUE && trickReadOnPts != INVALID_PTS_VALUE &&
+                        pts < trickReadOnPts)
+                    {
+                        /* short of the target: on to the next keyframe */
+                        ffmpeg_printf(20, "trick: keyframe %"PRId64" read over\n", pts);
+                        seekWaitVideoKey = true;
+                        seekVideoSkipped = 0;
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
                     if (trickSpeed)
                     {
-                        trickMiss = 0;
+                        /* the step stays longer after a long GOP, a step less each time */
+                        trickMissRun = 0;
+                        if (trickMiss > 0)
+                            trickMiss--;
                         /* the distance in the stream, scaled by the speed */
                         int64_t dist = (pts == INVALID_PTS_VALUE) ? 0 : (pts - trickAnchorPts) * (trickSpeed > 0 ? 1 : -1);
                         if (dist < 0)
                         {
                             dist = 0;
                         }
+                        if (trickFirst)
+                        {
+                            /* the first one a step after the picture on screen:
+                             * the anchor moves up to it */
+                            int64_t cap = (int64_t)abs(trickSpeed) * TRICK_STEP_90K;
+                            if (pts != INVALID_PTS_VALUE && dist > cap)
+                            {
+                                trickAnchorPts = pts - (trickSpeed > 0 ? cap : -cap);
+                                dist = cap;
+                            }
+                            trickFirst = false;
+                        }
                         dist /= abs(trickSpeed);
                         if (pts != INVALID_PTS_VALUE)
                         {
                             trickKeyPts = pts;
                         }
+                        trickKeyPos = packet.pos;
+                        trickKeyPosPts = trickKeyPts;
                         trickOutPts = pts = dts = (trickBasePts + dist) & 0x1FFFFFFFFLL;
                         trickDueNs = trickStartNs + av_rescale(dist, 1000000000LL, 90000);
+                        trick_shown_add(trickOutPts, trickKeyPts, trickKeyPos);
                         trickStep = true;
+                        trickSought = false;
                         ffmpeg_printf(10, "trick: keyframe %"PRId64" as %"PRId64"\n", trickKeyPts, pts);
                     }
 #endif
@@ -4270,7 +5276,7 @@ static void FFMPEGThread(Context_t *context)
                 uint8_t skipPacket = 0;
                 int64_t mapped_pts;
                 int first_packet = currentAudioPts == -1;
-                bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, packet.size);
+                bitrate_bytes_add(&bitrate_audio_bytes, &bitrate_have_audio, &bitratePlayed[1], packet.size);
                 currentAudioPts = audioTrack->pts = pts = calcPts(cAVIdx, stream, packet.pts);
                 mapped_pts = pts;
                 dts = calcDts(cAVIdx, stream, packet.dts);
@@ -4333,6 +5339,8 @@ static void FFMPEGThread(Context_t *context)
 
                 if (packet.data && packet.size > 0)
                 {
+                    /* a change these bring is given when the playback reaches pts */
+                    audio_live_read_pts = pts;
                     audio_live_packet(audioTrack->Id, audioTrack->stream, packet.data, (size_t)packet.size);
                     /* a decoded or transcoded track takes its channels from the frames */
                     if (audioTrack->inject_as_pcm != 1 && audioTrack->inject_raw_pcm != 1 && !audioTrack->transcode)
@@ -4965,9 +5973,28 @@ static void FFMPEGThread(Context_t *context)
                 */
             }
 
+#ifdef HAVE_KEYFRAME_TRICK
+            if (trickSpeed && ffmpegStatus < 0 && ffmpegStatus != AVERROR_EXIT && !PlaybackDieNow(0))
+            {
+                /* the end of the input while winding: the last picture
+                 * stays, as when no keyframe is beyond it; c plays on */
+                if (trickDueNs != INT64_MAX)
+                {
+                    ffmpeg_printf(10, "trick: end of the input after %"PRId64"\n", trickKeyPts);
+                    trickDueNs = INT64_MAX;
+                    E2iSendMsg("{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                }
+                trickStep = true;
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                usleep(10000);
+                continue;
+            }
+#endif
+
             if(!is_finish_timeout() && !context->playback->isTSLiveMode)
             {
                 isWaitingForFinish = 1;
+                ReadAtEndSet(1);
                 update_finish_timeout();
                 releaseMutex(__FILE__, __FUNCTION__,__LINE__);
                 usleep(100000);
@@ -5056,6 +6083,7 @@ static void FFMPEGThread(Context_t *context)
     }
     hevc_hdr_detector_reset(&hevcHdrDetector);
     hevcHdrStream = NULL;
+    live_preroll_drop(&livePreroll);
     video_live_reset();
 #ifdef HAVE_CLOSED_CAPTIONS
     /* update_tracks() of main() reads ccEmbedded (cc_add_track) under the
@@ -5422,6 +6450,7 @@ static int open_input_retrying(Context_t *context, int32_t AVIdx, const char *fi
     uint32_t window = p->httpTimeout > OPEN_HTTP_RETRY_WINDOW_MS ? p->httpTimeout : OPEN_HTTP_RETRY_WINDOW_MS;
     int64_t start = av_gettime_relative();
     int attempt, err;
+    int lateRetry = 0;
 
     if (http && av_dict_copy(&saved, *opts, 0) < 0)
     {
@@ -5435,9 +6464,20 @@ static int open_input_retrying(Context_t *context, int32_t AVIdx, const char *fi
             break;
         if ((av_gettime_relative() - start) / 1000 >= (int64_t)window)
         {
-            ffmpeg_err("open failed %d after %u s, not tried again: %s\n",
-                       err, (unsigned)((av_gettime_relative() - start) / AV_TIME_BASE), filename);
-            break;
+            /* A server that sent nothing within the timeout gets one more
+             * attempt also after the window: IPTV servers that serve a
+             * channel nobody watches only to the next request, after the
+             * first one waited in vain. */
+            if (err == AVERROR(ETIMEDOUT) && !lateRetry)
+            {
+                lateRetry = 1;
+            }
+            else
+            {
+                ffmpeg_err("open failed %d after %u s, not tried again: %s\n",
+                           err, (unsigned)((av_gettime_relative() - start) / AV_TIME_BASE), filename);
+                break;
+            }
         }
         ffmpeg_err("open failed %d (attempt %d of %d), trying again: %s\n",
                    err, attempt, OPEN_HTTP_ATTEMPTS, filename);
@@ -5858,7 +6898,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
                     av_dict_set(&avio_opts, "headers", "\r\n", AV_DICT_APPEND);
                 }
             }
-            av_dict_set(&avio_opts, "headers", "X-DRM-Api-Level: 2\r\n", AV_DICT_APPEND);
+            av_dict_set(&avio_opts, "headers", "X-DRM-Api-Level: 3\r\n", AV_DICT_APPEND);
         }
     }
 
@@ -5976,6 +7016,8 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
         return open_stalled(AVIdx, "stream info");
     }
     read_stall_disarm();
+
+    mpegts_latm_codec_fix(avContextTab[AVIdx]);
 
 #ifdef USE_CUSTOM_IO
     /* opened: from here on the plain read function, as without the wait */
@@ -6347,10 +7389,9 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
     {
         av_log_set_level( AV_DEBUG_LEVEL );
     }
-    else
-    {
-        av_log_set_callback( ffmpeg_silen_callback );
-    }
+    /* without AV_DEBUG_LEVEL nothing of FFmpeg is printed, as before, apart
+     * from the {"log":...} lines of ffmpeg_log_note() */
+    av_log_set_callback(ffmpeg_log_callback);
 
     __atomic_store_n(&context->playback->abortRequested, 0, __ATOMIC_RELEASE);
     int32_t res = container_ffmpeg_init_av_context(context, playFilesNames->szFirstFile, playFilesNames->iFirstFileSize, \
@@ -7317,7 +8358,7 @@ static int32_t container_ffmpeg_seek_bytes(off_t pos)
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
 /* Start, change or end the trick play: *arg is the speed, 0 ends it and
  * returns the stream PTS of the last keyframe to go on from. */
 static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
@@ -7338,63 +8379,105 @@ static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
             ffmpeg_err("trick: no video track it can wind\n");
             return cERR_CONTAINER_FFMPEG_ERR;
         }
-        if (!trickSpeed && (context->output->Command(context, OUTPUT_PTS, &screen) < 0 || !screen))
+        /* a live input has no keyframes ahead or behind to seek to */
+        if (!trickSpeed && (context->playback->isTSLiveMode || !avContextTab[0] ||
+                            avContextTab[0]->duration == AV_NOPTS_VALUE || avContextTab[0]->duration <= 0))
         {
-            ffmpeg_err("trick: no picture on screen yet\n");
+            ffmpeg_err("trick: an input without a length is not wound\n");
             return cERR_CONTAINER_FFMPEG_ERR;
         }
+        /* a server that sends data from before the range: see trick_landing() */
+        if (trickUnwindable)
+        {
+            ffmpeg_err("trick: the server of this input does not send the ranges asked for, it is not wound\n");
+            return cERR_CONTAINER_FFMPEG_ERR;
+        }
+        if (context->output->Command(context, OUTPUT_PTS, &screen) < 0 || !screen)
+        {
+            if (!trickSpeed)
+            {
+                ffmpeg_err("trick: no picture on screen yet\n");
+                return cERR_CONTAINER_FFMPEG_ERR;
+            }
+            screen = (unsigned long long)trickOutPts;
+        }
+    }
+    else if (trickSpeed)
+    {
+        /* the end: the keyframe on screen, which can be a step behind the
+         * last one read */
+        context->output->Command(context, OUTPUT_PTS, &screen);
     }
 
+    __atomic_add_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
     getMutex_wr(__FILE__, __FUNCTION__,__LINE__);
+    __atomic_sub_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
     clock_gettime(CLOCK_MONOTONIC, &ts);
     if (speed)
     {
+        int64_t out = (int64_t)(screen & 0x1FFFFFFFFULL);
+        int64_t pos = -1;
+
         if (trickSpeed)
         {
-            /* a new speed goes on from the last keyframe */
-            trickAnchorPts = trickKeyPts;
-            trickBasePts = trickOutPts;
+            /* a new speed goes on from the keyframe on screen, not from the
+             * ones written after it for the old speed: they are cleared */
+            trickAnchorPts = trickKeyPts = trick_shown_key(out, &pos, &trickKeyPosPts);
         }
         else
         {
-            trickAnchorPts = trickKeyPts = trickBasePts = trickOutPts = (int64_t)(screen & 0x1FFFFFFFFULL);
-            /* what is queued plays in real time */
-            context->output->Command(context, OUTPUT_CLEAR, NULL);
+            trickAnchorPts = trickKeyPts = out;
+            /* the bytes go from the keyframe read before the picture */
+            trickKeyPosPts = INVALID_PTS_VALUE;
+            pos = read_key_find(out, &trickKeyPosPts);
+            trickHttp = trick_http_input(avContextTab[0]);
+            /* MPEG-TS/PS over http by bytes from the first step on */
+            trickUseBytes = trickHttp && trick_bytes_ok(avContextTab[0]);
         }
+        trickBasePts = trickOutPts = out;
+        trickKeyPos = pos;
+        trick_shown_reset(trickAnchorPts, pos, trickKeyPosPts);
+        /* what is queued plays in real time, or at the old speed */
+        context->output->Command(context, OUTPUT_CLEAR, NULL);
         trickSpeed = speed;
         trickStartNs = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
         trickDueNs = 0;
         trickMiss = 0;
+        trickMissRun = 0;
+        trickFirst = true;
         trickStep = true;
+        trickSought = false;
+        trickCheckUs = AV_NOPTS_VALUE;
+        trickHold = false;
     }
     else
     {
-        *arg = trickSpeed ? trickKeyPts : INVALID_PTS_VALUE;
+        *arg = trickSpeed ? trick_shown_key((int64_t)(screen & 0x1FFFFFFFFULL), NULL, NULL) : INVALID_PTS_VALUE;
         trickSpeed = 0;
         trickStep = false;
+        trickSought = false;
+        trickCheckUs = AV_NOPTS_VALUE;
+        /* the seek to the picture on screen comes next */
+        trickHold = *arg != INVALID_PTS_VALUE;
+        trickHoldNs = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + 2000000000LL;
     }
     releaseMutex(__FILE__, __FUNCTION__,__LINE__);
-    ffmpeg_printf(10, "trick: speed %d from %"PRId64"\n", speed, trickAnchorPts);
+    ffmpeg_printf(10, "trick: speed %d from %"PRId64" (screen %llu)\n", speed,
+                  speed ? trickAnchorPts : *arg, screen);
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
-/* The stream PTS of a picture of the trick play. */
+/* The stream PTS of the picture of the trick play on screen: the keyframe
+ * written last before the output PTS *pts, the last one written once the
+ * winding stands (the end or the start). */
 static int32_t container_ffmpeg_trick_pts(int64_t *pts)
 {
-    int32_t speed = trickSpeed;
-
-    if (!speed)
+    if (!trickSpeed)
     {
         return cERR_CONTAINER_FFMPEG_ERR;
     }
-    int64_t dist = (*pts - trickBasePts) & 0x1FFFFFFFFLL;
-    /* a picture from before the last change of the speed */
-    if (dist >= (1LL << 32))
-    {
-        dist = 0;
-    }
-    int64_t pts_stream = trickAnchorPts + dist * speed;
-    *pts = pts_stream < 0 ? 0 : pts_stream & 0x1FFFFFFFFLL;
+    int64_t key = trick_shown_key(*pts & 0x1FFFFFFFFLL, NULL, NULL);
+    *pts = key < 0 ? 0 : key;
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 #endif
@@ -7434,7 +8517,13 @@ static int32_t container_ffmpeg_seek_us(Context_t *context, int64_t offset_us, u
 
     target_us = offset_us;
     /* The playback layer holds isSeeking until the output has been reset. */
+#ifdef HAVE_KEYFRAME_TRICK
+    __atomic_add_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
+#endif
     getMutex_wr(__FILE__, __FUNCTION__,__LINE__);
+#ifdef HAVE_KEYFRAME_TRICK
+    __atomic_sub_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
+#endif
     /* An input that cannot seek (http without ranges, a pipe) only goes
      * forward, by reading: the seek of the play thread fails for a target
      * before the read position, after the output has been cleared, and the
@@ -7959,7 +9048,7 @@ static int32_t Command(void  *_context, ContainerCmd_t command, void *argument)
         *((int32_t*)argument) = size;
         break;
     }
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
     case CONTAINER_TRICK:
     {
         ret = container_ffmpeg_trick(context, (int64_t *)argument);
