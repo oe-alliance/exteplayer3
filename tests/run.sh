@@ -252,11 +252,32 @@ $cc -g -fsanitize=undefined -ffunction-sections -fdata-sections -Iinclude -Iexte
     -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" tests/pacing_test.c tools/debug.c \
     -Wl,--gc-sections -pthread -o "$tmp/pacing"
 timeout 20 "$tmp/pacing"
+# The lead limit against the decoder clocks (EP3_LEAD_LIMIT_MS) with a test
+# clock: default, off, own clock per stream, no clock, the 33 bit wrap, a
+# clock that stands, seek, a new run after a seek or a jump, stop, held
+# through a pause, trick play, one log line per hold.
+$cc -g -fsanitize=undefined -ffunction-sections -fdata-sections -Iinclude -Iexternal \
+    -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" tests/lead_limit_test.c tools/debug.c \
+    -Wl,--gc-sections -pthread -o "$tmp/lead_limit"
+timeout 20 "$tmp/lead_limit"
+# The start buffer of a live http TS: held until 2 s of media, a burst at
+# once, the time and size limits, read errors and a new clock; ASan for the
+# held packets.
+$cc -g -fsanitize=address,undefined -Wall -Werror -Wno-deprecated-declarations -Iinclude -Iexternal \
+    -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" tests/live_preroll_test.c tools/debug.c \
+    -pthread "$FFMPEG_BUILD/libavcodec/libavcodec.a" "$FFMPEG_BUILD/libavutil/libavutil.a" \
+    -lm -ldl ${FFMPEG_EXTRA_LIBS:-} -o "$tmp/live_preroll"
+ASAN_OPTIONS=detect_leaks=1 timeout 20 "$tmp/live_preroll"
+rm -f "$tmp/live_preroll"
 # The fallback frame rate of the video decoder, with a node of the test.
 $cc -g -fsanitize=undefined -ffunction-sections -fdata-sections \
     -Wno-deprecated-declarations -Iinclude -Iexternal -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" \
     tests/fallback_framerate_test.c tools/debug.c -Wl,--gc-sections -pthread -o "$tmp/fallback_framerate"
 timeout 20 "$tmp/fallback_framerate"
+# -L LOG_TIME and the ring of the last lines.
+$cc -g -fsanitize=address,undefined -Wall -Iinclude -I"$FFMPEG_BUILD" -I"$FFMPEG_SOURCE" \
+    tests/log_ring_test.c tools/debug.c -pthread -o "$tmp/log_ring"
+(cd "$tmp" && timeout 20 ./log_ring)
 for test in subtitle writers buffering_chunk progressive; do
     sources="tests/${test}_test.c tools/debug.c"
     sanitizers=undefined

@@ -573,6 +573,10 @@ static int LinuxDvbApplyAVSync(Context_t *context)
 #ifdef HAVE_DREAMNEXTGEN
     /* The Dreambox kernel audio backend also needs sync for non-DASH streams. */
     enabled = 1;
+#else
+    /* the trick play writes keyframes only, no audio the video could wait for */
+    if (context && context->playback && (context->playback->isForwarding || context->playback->BackWard))
+        enabled = 0;
 #endif
     if (ioctl(audiofd, AUDIO_SET_AV_SYNC, enabled) == -1)
     {
@@ -1453,15 +1457,27 @@ int LinuxDvbAVSync(Context_t  *context, char *type __attribute__((unused))) {
 
 /* Whether a clear of the audio buffer restarts the decoder too, for a codec
  * the receiver can pass on as a bitstream. EP3_CLEAR_RESTART=0 in the
- * environment keeps the clear alone. */
-static bool LinuxDvbClearRestartsDecoder(int streamType)
+ * environment keeps the clear alone. eac3Box: LinuxDvbEac3NeedsRestart(),
+ * read before the mutex. */
+static bool LinuxDvbClearRestartsDecoder(int streamType, bool eac3Box)
 {
     const char *env = getenv("EP3_CLEAR_RESTART");
 
     if (env && !strcmp(env, "0"))
         return false;
+    /* Vu+ Ultimo 4K / Duo 4K SE: setting the DD+ bypass mode again on a
+     * running DD+ decoder reconfigures the HDMI output and leaves it silent
+     * (OpenBH 02397bd). The DD+ start restart seeks by 0 s, so with a restart
+     * here every DD+ start set the bypass mode twice and stayed silent. A DD+
+     * decoder on these boxes is only ever flushed by a clear. */
+    if (AUDIOTYPE_AC3_PLUS == streamType && eac3Box)
+        return false;
+    /* AAC (ADTS): after a seek a clear alone left the decoder at the PTS it
+     * had decoded ahead before the seek, about 6 s past the target, and the
+     * position stood there until a later seek (Vu+ Uno 4K SE: 5.1, 7.1,
+     * 96 kHz and stereo 44.1 kHz; AAC decoded in software was right). */
     return AUDIOTYPE_AC3 == streamType || AUDIOTYPE_AC3_PLUS == streamType ||
-           AUDIOTYPE_DTS == streamType;
+           AUDIOTYPE_DTS == streamType || AUDIOTYPE_AAC_PLUS == streamType;
 }
 
 int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
@@ -1469,14 +1485,18 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
     int32_t ret = cERR_LINUXDVB_NO_ERROR;
     uint8_t video = !strcmp("video", type);
     uint8_t audio = !strcmp("audio", type);
+    bool eac3Box = false;
 
     linuxdvb_printf(10, "LinuxDvbClear v%d a%d\n", video, audio);
 
     if ( (video && videofd != -1) || (audio && audiofd != -1) )
     {
-        /* reads /proc files the first time: before the mutex is taken */
+        /* reads /proc files: before the mutex is taken */
         if (audio && audiofd != -1)
+        {
             (void)LinuxDvbDtsHdModeUsable();
+            eac3Box = LinuxDvbEac3NeedsRestart();
+        }
         getLinuxDVBMutex();
 
         if (video && videofd != -1)
@@ -1526,7 +1546,7 @@ int LinuxDvbClear(Context_t  *context __attribute__((unused)), char *type)
                     }
                     LinuxDvbRestoreAudioChannel();
                 }
-                else if (writer && audioRunning && LinuxDvbClearRestartsDecoder(writer->caps->dvbStreamType))
+                else if (writer && audioRunning && LinuxDvbClearRestartsDecoder(writer->caps->dvbStreamType, eac3Box))
                 {
                     /* AC-3, E-AC-3 and DTS can go to the HDMI output as a
                      * bitstream. After a backward seek, a clear alone leaves the
@@ -2636,6 +2656,53 @@ static void LinuxDvbVideoInfoPoll(Context_t *context, unsigned long long pts)
     }
 }
 
+/* Where the play thread spends its time, for the status line of the log: the
+ * device of a running write (0 none, LINUXDVB_DIAG_VIDEO/_AUDIO) and since
+ * when, and the ms spent writing per device in all (they wrap). 32 bit
+ * values, written by the play thread only. */
+static volatile int32_t diagWriteDev;
+static volatile uint32_t diagWriteStartMs;
+static volatile uint32_t diagWriteTotalMs[3];
+
+static uint32_t DiagNowMs(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)((uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+static void DiagWriteBegin(int dev)
+{
+    diagWriteStartMs = DiagNowMs();
+    __atomic_store_n(&diagWriteDev, dev, __ATOMIC_RELEASE);
+}
+
+static void DiagWriteEnd(void)
+{
+    int dev = __atomic_load_n(&diagWriteDev, __ATOMIC_ACQUIRE);
+
+    if (dev > 0 && dev < 3)
+        diagWriteTotalMs[dev] += DiagNowMs() - diagWriteStartMs;
+    __atomic_store_n(&diagWriteDev, 0, __ATOMIC_RELEASE);
+}
+
+void LinuxDvbDiag(LinuxDvbDiag_t *diag)
+{
+    unsigned long long int pts;
+
+    diag->videoPts = diag->audioPts = -1;
+    /* the raw decoder clocks, without the bounds of LinuxDvbPts() */
+    if (videofd >= 0 && !ioctl(videofd, VIDEO_GET_PTS, (void*)&pts))
+        diag->videoPts = (int64_t)pts;
+    if (audiofd >= 0 && !ioctl(audiofd, AUDIO_GET_PTS, (void*)&pts))
+        diag->audioPts = (int64_t)pts;
+    diag->writeDev = __atomic_load_n(&diagWriteDev, __ATOMIC_ACQUIRE);
+    diag->writeMs = diag->writeDev ? (int64_t)(uint32_t)(DiagNowMs() - diagWriteStartMs) : 0;
+    diag->writeTotalMs[0] = diagWriteTotalMs[LINUXDVB_DIAG_VIDEO];
+    diag->writeTotalMs[1] = diagWriteTotalMs[LINUXDVB_DIAG_AUDIO];
+}
+
 static int Write(void  *_context, void *_out)
 {
     Context_t          *context  = (Context_t  *) _context;
@@ -2737,7 +2804,9 @@ static int Write(void  *_context, void *_out)
 
             if (writer->writeData)
             {
+                DiagWriteBegin(LINUXDVB_DIAG_VIDEO);
                 res = writer->writeData(&call);
+                DiagWriteEnd();
             }
 
             if (res < 0)
@@ -2798,7 +2867,9 @@ static int Write(void  *_context, void *_out)
 
             if (writer->writeData)
             {
+                DiagWriteBegin(LINUXDVB_DIAG_AUDIO);
                 res = writer->writeData(&call);
+                DiagWriteEnd();
             }
 
             if (res >= 0)

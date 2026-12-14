@@ -177,6 +177,21 @@ else
   fi
 fi
 
+# ---- tests/trick_play.py --------------------------------------------------
+what="trick play of the player: f8/b8 on keyframes only without audio, continue, trick end, refused in live TS mode"
+if ! have tests/trick_play.py; then
+  skip trick_play "tests/trick_play.py is not in this tree" "$what"
+else
+  selected trick_play && player timing
+  if [ $timing = yes ]; then
+    step trick_play 600 "$what" \
+      python3 tests/trick_play.py --player "$OUT/exteplayer3-timing" --ffmpeg "$FF" \
+      --video-output "$VPES" --audio-output "$APES"
+  else
+    skip trick_play "the timing player did not build" "$what"
+  fi
+fi
+
 # ---- tests/cover.py -------------------------------------------------------
 what="--cover: embedded cover of MP3, FLAC, M4A, Ogg, Matroska written as it is, playback unchanged"
 if ! have tests/cover.py; then
@@ -232,6 +247,34 @@ else
       python3 tests/open_retry.py --player "$OUT/exteplayer3-host" --ffmpeg "$FF" --pcm-fifo "$FIFO"
   else
     skip open_retry "the host player did not build" "$what"
+  fi
+fi
+
+# ---- tests/fake_range.py --------------------------------------------------
+what="seeks in an http TS whose server sends the start of a 15 s block for a range: from byte 0 / read on to the target"
+if ! have tests/fake_range.py; then
+  skip fake_range "tests/fake_range.py is not in this tree" "$what"
+else
+  selected fake_range && player host
+  if [[ $host = yes ]]; then
+    step fake_range 300 "$what" \
+      python3 tests/fake_range.py --player "$OUT/exteplayer3-host" --ffmpeg "$FF"
+  else
+    skip fake_range "the host player did not build" "$what"
+  fi
+fi
+
+# ---- tests/live_preroll.py ------------------------------------------------
+what="start buffer of a live http TS: real time from the first byte, a burst, off"
+if ! have tests/live_preroll.py; then
+  skip live_preroll "tests/live_preroll.py is not in this tree" "$what"
+else
+  selected live_preroll && player host
+  if [[ $host = yes ]]; then
+    step live_preroll 300 "$what" \
+      python3 tests/live_preroll.py --player "$OUT/exteplayer3-host" --ffmpeg "$FF"
+  else
+    skip live_preroll "the host player did not build" "$what"
   fi
 fi
 
